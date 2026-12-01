@@ -4,6 +4,9 @@ from functools import wraps
 
 from desk.http import DeskHttpClient, serve_desk
 from desk.receipts import AcceptReceipt, match_accept_receipt
+from handoff.audit_store import AuditStore
+from handoff.audit_windows import AuditWindows
+from handoff.audited_acceptance import audited_accept, get_audit
 from handoff.continuation import continue_transfer, get_continuation_receipt
 from handoff.publication import close_shift, lookup_close
 from handoff.store import HandoffStore
@@ -23,16 +26,18 @@ from shift.store import ShiftStore
 
 
 class Operations:
-    def __init__(self, db, desk_client, checkpoint):
+    def __init__(self, db, desk_client, checkpoint, windows=None):
         self.shifts = ShiftStore(db)
         self.questions = QuestionStore(db)
         self.routing = RoutingStore(db)
         self.handoff = HandoffStore(db)
+        self.audit = AuditStore(db)
         self.desk_client = desk_client
         self.checkpoint = checkpoint
+        self.windows = windows if windows is not None else AuditWindows()
 
     def initialize(self):
-        for store in (self.shifts, self.questions, self.routing, self.handoff):
+        for store in (self.shifts, self.questions, self.routing, self.handoff, self.audit):
             store.initialize()
 
     def seed(self):
@@ -75,6 +80,7 @@ class Operations:
 
     def accept(self, shift_id, desk_id, transfer_id, operation_id):
         self.require_desk(shift_id, desk_id)
+        self.windows.wait_clear(text(shift_id, 'shift_id'))
         return deliver_transfer(self.routing, self.desk_client(desk_id), shift_id, desk_id,
                                 transfer_id, operation_id, self.checkpoint).receipt
 
@@ -106,8 +112,15 @@ class Operations:
         return asdict(get_continuation_receipt(self.handoff, operation_id))
 
     def answer(self, shift_id, question_id, operation_id, summary, basis):
+        self.windows.wait_clear(text(shift_id, 'shift_id'))
         return answer_question(self.questions, self.verify_basis, shift_id, question_id,
                                operation_id, summary, basis)
+
+    def audited_accept(self, shift_id, desk_id, transfer_id, operation_id):
+        return audited_accept(self, shift_id, desk_id, transfer_id, operation_id)
+
+    def audit_get(self, operation_id):
+        return get_audit(self, operation_id)
 
     def verify_basis(self, original, basis):
         shift_id, question_id = original['shift_id'], original['question_id']
@@ -145,6 +158,7 @@ OPERATIONS_ROUTES = {
     '/accept': 'accept', '/receipt': 'receipt', '/receipts': 'receipts', '/seal': 'seal',
     '/close': 'close', '/lookup': 'lookup', '/continue': 'continuation',
     '/continuation/receipt': 'continuation_receipt', '/answer': 'answer',
+    '/accept/audited': 'audited_accept', '/accept/audit/get': 'audit_get',
 }
 
 
@@ -155,8 +169,9 @@ def serve_operations(db_path, desk_ports, port=0, *, seed=True, checkpoint=None)
             raise Problem('unavailable', 'desk has no configured local endpoint')
         return DeskHttpClient(desk_ports[desk_id])
 
+    windows = AuditWindows()
     with connect(db_path) as db:
-        operations = Operations(db, desk_client, checkpoint)
+        operations = Operations(db, desk_client, checkpoint, windows)
         operations.initialize()
         if seed:
             operations.seed()
@@ -167,7 +182,7 @@ def serve_operations(db_path, desk_ports, port=0, *, seed=True, checkpoint=None)
         @wraps(method)
         def invoke(**values):
             with connect(db_path) as db:
-                return method(Operations(db, desk_client, checkpoint), **values)
+                return method(Operations(db, desk_client, checkpoint, windows), **values)
 
         # Expose the bound method's signature without putting a request on the warmup connection.
         invoke.__signature__ = inspect_route_signature(method)
